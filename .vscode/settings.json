@@ -1,0 +1,9 @@
+{
+  "chat.agent.enabled": true,
+  "chat.tools.terminal.autoApprove": {
+    "/^pwd$/": true,
+    "/^terraform version$/": true,
+    "/^tfpolicy version$/": true,
+    "/^terraform fmt( -recursive)?( -check)?( -diff)?$/": true
+  }
+}

@@ -1,0 +1,26 @@
+// VS Code dev container for the hackathon kit (optional: the kit also runs
+// natively on Windows, macOS and Linux). Installs Terraform, tfpolicy 0.5.0
+// and terraform-mcp-server, then opens the repo with GitHub Copilot Chat.
+{
+  "name": "tf-agentic-hackathon",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/terraform:1": {
+      "version": "1.14.0",
+      "tflint": "latest"
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "GitHub.copilot-chat",
+        "hashicorp.terraform",
+        "HashiCorp.HCL"
+      ]
+    }
+  },
+  "remoteEnv": {
+    "TFE_TOKEN": "${localEnv:TFE_TOKEN}"
+  }
+}

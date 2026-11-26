@@ -1,0 +1,186 @@
+name: hackathon-ci
+
+# Runs the same checks a team runs on a laptop:
+#   terraform fmt / init / validate / test   (mock providers, no cloud credentials)
+#   tfpolicy validate / test                 (tfpolicy 0.5.0)
+# Plus an optional speculative plan in HCP Terraform when it is configured.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: ">=1.14.0 <2.0.0"
+  TFPOLICY_VERSION: "0.5.0"
+
+jobs:
+  discover:
+    name: Discover modules and policies
+    runs-on: ubuntu-latest
+    outputs:
+      tf_dirs: ${{ steps.find.outputs.tf_dirs }}
+      policy_dirs: ${{ steps.find.outputs.policy_dirs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: find
+        shell: bash
+        run: |
+          set -euo pipefail
+          roots=()
+          for d in examples modules; do [ -d "$d" ] && roots+=("$d"); done
+          if [ "${#roots[@]}" -eq 0 ]; then
+            echo 'tf_dirs=[]' >> "$GITHUB_OUTPUT"
+            echo 'policy_dirs=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A module directory is the folder holding *.tftest.hcl, or its
+          # parent when the tests live in a tests/ subfolder.
+          tf_dirs=$(find "${roots[@]}" -name '*.tftest.hcl' -not -path '*/.terraform/*' -print0 \
+            | xargs -0 -r -n1 dirname \
+            | sed -E 's#/tests$##' \
+            | sort -u \
+            | jq -R . | jq -cs .)
+
+          # A policy directory is any */policy folder with policies/ and tests/.
+          policy_dirs=$(find "${roots[@]}" -type d -name policy -not -path '*/.terraform/*' \
+            | while read -r p; do if [ -d "$p/policies" ] && [ -d "$p/tests" ]; then echo "$p"; fi; done \
+            | sort -u \
+            | jq -R . | jq -cs .)
+
+          echo "tf_dirs=$tf_dirs" >> "$GITHUB_OUTPUT"
+          echo "policy_dirs=$policy_dirs" >> "$GITHUB_OUTPUT"
+          echo "Terraform dirs: $tf_dirs"
+          echo "Policy dirs:    $policy_dirs"
+
+  terraform:
+    name: terraform (${{ matrix.dir }})
+    needs: discover
+    if: needs.discover.outputs.tf_dirs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.discover.outputs.tf_dirs) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+      - name: terraform init
+        run: terraform init -backend=false -input=false
+      - name: terraform validate
+        run: terraform validate
+      - name: terraform test
+        run: terraform test
+
+  tfpolicy:
+    name: tfpolicy (${{ matrix.dir }})
+    needs: discover
+    if: needs.discover.outputs.policy_dirs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.discover.outputs.policy_dirs) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tfpolicy ${{ env.TFPOLICY_VERSION }} (SHA256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$TFPOLICY_VERSION"
+          zip="tfpolicy_${v}_linux_amd64.zip"
+          sums="tfpolicy_${v}_SHA256SUMS"
+          base="https://releases.hashicorp.com/tfpolicy/${v}"
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          curl -fsSLO "$base/$zip"
+          curl -fsSLO "$base/$sums"
+          grep " ${zip}\$" "$sums" > check.txt
+          test -s check.txt
+          sha256sum -c check.txt
+          unzip -q "$zip" tfpolicy
+          sudo install -m 0755 tfpolicy /usr/local/bin/tfpolicy
+          tfpolicy version
+      - name: tfpolicy validate
+        working-directory: ${{ matrix.dir }}
+        run: tfpolicy validate --policies=policies
+      - name: tfpolicy test
+        working-directory: ${{ matrix.dir }}
+        run: tfpolicy test --policies=policies --tests=tests
+
+  hcp-terraform-gate:
+    name: HCP Terraform configured?
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
+          TFC_WORKSPACE: ${{ vars.TFC_WORKSPACE }}
+          TFC_ORGANIZATION: ${{ vars.TFC_ORGANIZATION }}
+        run: |
+          if [ -n "$TFE_TOKEN" ] && [ -n "$TFC_WORKSPACE" ] && [ -n "$TFC_ORGANIZATION" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "HCP Terraform plan will run in $TFC_ORGANIZATION/$TFC_WORKSPACE."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping the HCP Terraform plan: set the TFE_TOKEN secret and the TFC_ORGANIZATION and TFC_WORKSPACE variables to enable it."
+          fi
+
+  hcp-terraform-plan:
+    name: hcp-terraform-plan
+    needs: [hcp-terraform-gate, terraform]
+    if: needs.hcp-terraform-gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TF_CLOUD_ORGANIZATION: ${{ vars.TFC_ORGANIZATION }}
+      TF_WORKSPACE: ${{ vars.TFC_WORKSPACE }}
+      CONFIG_DIRECTORY: examples/s3-secure-storage
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Upload configuration
+        id: upload
+        uses: hashicorp/tfc-workflows-github/actions/upload-configuration@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
+        env:
+          TF_API_TOKEN: ${{ secrets.TFE_TOKEN }}
+        with:
+          workspace: ${{ env.TF_WORKSPACE }}
+          directory: ${{ env.CONFIG_DIRECTORY }}
+          speculative: "true"
+      - name: Create speculative plan
+        id: run
+        uses: hashicorp/tfc-workflows-github/actions/create-run@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
+        env:
+          TF_API_TOKEN: ${{ secrets.TFE_TOKEN }}
+        with:
+          workspace: ${{ env.TF_WORKSPACE }}
+          configuration_version: ${{ steps.upload.outputs.configuration_version_id }}
+          plan_only: "true"
+          message: "Speculative plan from GitHub Actions (${{ github.sha }})"
+      - name: Plan summary
+        if: always()
+        shell: bash
+        env:
+          RUN_STATUS: ${{ steps.run.outputs.run_status }}
+          RUN_LINK: ${{ steps.run.outputs.run_link }}
+        run: |
+          {
+            echo "### HCP Terraform speculative plan"
+            echo ""
+            echo "- Status: ${RUN_STATUS:-unknown}"
+            echo "- Run: ${RUN_LINK:-n/a}"
+          } >> "$GITHUB_STEP_SUMMARY"
